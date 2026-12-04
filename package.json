@@ -2,7 +2,7 @@
   "name": "streak-desk",
   "private": true,
   "dependencies": {
-    "@sparticuz/chromium": "^131.0.1",
-    "puppeteer-core": "^23.11.1"
+"@sparticuz/chromium": "^138.0.0",
+"puppeteer-core": "^24.15.0"
   }
 }
