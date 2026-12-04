@@ -77,7 +77,13 @@ button:disabled{opacity:.5}
     <input id="username" type="text" autocomplete="off">
     <label for="password">Password TikTok <small id="hasPassword"></small></label>
     <input id="password" type="password" autocomplete="new-password">
-    <div class="actions"><button id="qr">Login via QR</button></div>
+    <div class="actions"><button id="pl">Login + kode verifikasi</button><button id="qr">Login via QR</button></div>
+    <div id="codeBox" hidden>
+      <label for="vcode">Kode verifikasi dari TikTok (email/SMS)</label>
+      <input id="vcode" type="text" inputmode="numeric" autocomplete="one-time-code">
+      <div class="actions"><button class="main" id="sendCode">Kirim kode</button></div>
+    </div>
+    <p class="msg" id="plMsg"></p>
     <p class="msg" id="qrMsg"></p>
     <img id="qrImg" alt="QR login TikTok" hidden style="max-width:260px;width:100%;border:2px solid var(--ink);border-radius:4px;margin-top:8px;background:#fff">
   </section>
@@ -133,7 +139,7 @@ async function logs() {
 }
 $("enter").onclick = () => { pw = $("pw").value; load(); };
 $("pw").onkeydown = (e) => { if (e.key === "Enter") $("enter").click(); };
-$("save").onclick = async () => {
+const doSave = async () => {
   $("save").disabled = true;
   const body = {
     enabled: $("enabled").checked, dryRun: $("dryRun").checked, randomPick: $("randomPick").checked,
@@ -144,7 +150,9 @@ $("save").onclick = async () => {
   $("status").textContent = r.ok ? "Pengaturan disimpan." : "Gagal menyimpan.";
   if (r.ok) load();
   $("save").disabled = false;
+  return r.ok;
 };
+$("save").onclick = doSave;
 $("run").onclick = async () => {
   $("run").disabled = true; $("status").textContent = "Menjalankan... bisa sampai 1 menit.";
   try {
@@ -158,7 +166,7 @@ $("qr").onclick = async () => {
   $("qrMsg").textContent = "Membuka TikTok... tunggu QR muncul (sekitar 10 detik).";
   try {
     const r = await api("qr", { method: "POST" });
-    const rd = r.body.getReader(), dec = new TextDecoder(); let buf = "";
+    const rd = r.body.getReader(), dec = new TextDecoder(); let buf = "", dbg = false;
     for (;;) {
       const { value, done } = await rd.read(); if (done) break;
       buf += dec.decode(value, { stream: true });
@@ -167,12 +175,44 @@ $("qr").onclick = async () => {
         const m = JSON.parse(line);
         if (m.qr) { $("qrImg").src = "data:image/jpeg;base64," + m.qr; $("qrImg").hidden = false;
           $("qrMsg").textContent = "Buka TikTok di HP → Profil → ikon scan (QR) → scan gambar ini, lalu konfirmasi."; }
-        if (m.done) { $("qrImg").hidden = true;
+        if (m.debug) { $("qrImg").src = "data:image/jpeg;base64," + m.debug; $("qrImg").hidden = false; dbg = true; }
+        if (m.done) { if (!dbg) $("qrImg").hidden = true;
           $("qrMsg").textContent = m.done.ok ? "Login berhasil, sesi tersimpan." : "Gagal: " + m.done.error; }
       }
     }
   } catch { $("qrMsg").textContent = "Koneksi terputus. Coba lagi."; }
   load(); $("qr").disabled = false;
+};
+$("sendCode").onclick = async () => {
+  const code = $("vcode").value.trim(); if (!code) return;
+  const r = await api("code", { method: "POST", body: JSON.stringify({ code }) });
+  $("plMsg").textContent = r.ok ? "Kode dikirim ke bot, tunggu hasilnya..." : "Gagal mengirim kode.";
+  if (r.ok) { $("vcode").value = ""; $("codeBox").hidden = true; }
+};
+$("pl").onclick = async () => {
+  $("pl").disabled = true; $("qrImg").hidden = true; $("codeBox").hidden = true;
+  if (!(await doSave())) { $("pl").disabled = false; return; }
+  $("plMsg").textContent = "Memulai login... tunggu, jangan tutup halaman ini.";
+  let dbg = false;
+  try {
+    const r = await api("login", { method: "POST" });
+    const rd = r.body.getReader(), dec = new TextDecoder(); let buf = "";
+    for (;;) {
+      const { value, done } = await rd.read(); if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let i; while ((i = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, i); buf = buf.slice(i + 1); if (!line) continue;
+        const m = JSON.parse(line);
+        if (m.info) $("plMsg").textContent = m.info;
+        if (m.shot) { $("qrImg").src = "data:image/jpeg;base64," + m.shot; $("qrImg").hidden = false; }
+        if (m.need === "code") { $("codeBox").hidden = false; $("vcode").focus(); }
+        if (m.debug) { $("qrImg").src = "data:image/jpeg;base64," + m.debug; $("qrImg").hidden = false; dbg = true; }
+        if (m.done) { $("codeBox").hidden = true; if (!dbg) $("qrImg").hidden = true;
+          $("plMsg").textContent = m.done.ok ? "Login berhasil, sesi tersimpan." : "Gagal: " + m.done.error; }
+      }
+    }
+  } catch { $("plMsg").textContent = "Koneksi terputus. Coba lagi."; }
+  load(); $("pl").disabled = false;
 };
 $("refresh").onclick = logs;
 </script>
