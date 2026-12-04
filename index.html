@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Streak Desk</title>
+<style>
+:root{--bg:#edf0f5;--ink:#101828;--mute:#5b667a;--line:#c9d0dc;--pink:#fe2c55;--cyan:#12c9c4}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 ui-rounded,"Segoe UI",system-ui,sans-serif}
+main{max-width:720px;margin:0 auto;padding:20px 16px 64px}
+h1{font-size:2rem;margin:8px 0 2px;letter-spacing:-.02em}
+.sub,.msg{color:var(--mute)}.sub{margin:0 0 20px}.msg{margin-top:8px}
+section{background:#fff;border:2px solid var(--ink);border-radius:6px;padding:16px;margin-bottom:16px;box-shadow:4px 4px 0 var(--cyan)}
+h2{font-size:1.05rem;margin:0 0 10px}
+label{display:block;font-weight:600;margin:12px 0 4px}
+small{color:var(--mute);font-weight:400}
+input[type=text],input[type=password],input[type=number],textarea{width:100%;padding:10px;border:2px solid var(--ink);border-radius:4px;font:inherit;background:#fff}
+textarea{min-height:110px;resize:vertical}
+.row{display:flex;gap:12px}.row>*{flex:1}
+.check{display:flex;gap:10px;align-items:center;font-weight:600;margin:10px 0}
+.check input{width:22px;height:22px;accent-color:var(--pink)}
+button{font:inherit;font-weight:700;padding:12px 16px;border:2px solid var(--ink);border-radius:4px;background:#fff;cursor:pointer}
+button.main{background:var(--pink);color:#fff}
+button:disabled{opacity:.5}
+:focus-visible{outline:3px solid var(--cyan);outline-offset:2px}
+.actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:14px}
+.log{display:flex;gap:8px;padding:8px 0;border-top:1px solid var(--line);font-size:.9rem}
+.dot{width:10px;height:10px;border-radius:50%;margin-top:7px;flex:none}
+.ok{background:var(--cyan)}.bad{background:var(--pink)}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+<h1>Streak Desk</h1>
+
+<div id="login">
+  <p class="sub">Masukkan password admin untuk membuka panel.</p>
+  <section>
+    <label for="pw">Password admin</label>
+    <input id="pw" type="password" autocomplete="current-password">
+    <div class="actions"><button class="main" id="enter">Masuk</button></div>
+    <p class="msg" id="loginMsg"></p>
+  </section>
+</div>
+
+<div id="panel" hidden>
+  <p class="sub">Atur siapa yang dikirimi pesan streak, apa isinya, dan kapan jalannya.</p>
+
+  <section>
+    <h2>Kontrol</h2>
+    <label class="check"><input type="checkbox" id="enabled">Jadwal harian aktif</label>
+    <label class="check"><input type="checkbox" id="dryRun">Mode uji (buka chat tapi tidak kirim)</label>
+  </section>
+
+  <section>
+    <h2>Target</h2>
+    <label for="targets">Nama di inbox TikTok <small>(satu per baris)</small></label>
+    <textarea id="targets"></textarea>
+  </section>
+
+  <section>
+    <h2>Pesan</h2>
+    <label for="messages">Isi pesan <small>(satu per baris)</small></label>
+    <textarea id="messages"></textarea>
+    <label class="check"><input type="checkbox" id="randomPick">Pilih pesan secara acak</label>
+    <div class="row">
+      <div><label for="delayMin">Jeda min (detik)</label><input id="delayMin" type="number" inputmode="numeric"></div>
+      <div><label for="delayMax">Jeda maks (detik)</label><input id="delayMax" type="number" inputmode="numeric"></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Akun</h2>
+    <label for="sessionid">Cookie sessionid <small id="hasSession"></small></label>
+    <input id="sessionid" type="password" autocomplete="off">
+  </section>
+
+  <div class="actions">
+    <button class="main" id="save">Simpan pengaturan</button>
+    <button id="run">Jalankan sekarang</button>
+  </div>
+  <p class="msg" id="status"></p>
+
+  <section style="margin-top:24px">
+    <h2>Log terakhir</h2>
+    <button id="refresh" style="padding:6px 12px">Muat ulang</button>
+    <div id="logs"></div>
+  </section>
+</div>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let pw = "";
+const api = (a, opt = {}) =>
+  fetch("/api?a=" + a, { ...opt, headers: { "x-admin-password": pw, "content-type": "application/json" } });
+
+async function load() {
+  const r = await api("settings");
+  if (!r.ok) { $("loginMsg").textContent = "Password salah atau env belum diisi."; return; }
+  const d = await r.json();
+  $("enabled").checked = d.enabled; $("dryRun").checked = d.dryRun; $("randomPick").checked = d.randomPick;
+  $("targets").value = d.targets.join("\n"); $("messages").value = d.messages.join("\n");
+  $("delayMin").value = d.delayMin; $("delayMax").value = d.delayMax;
+  $("sessionid").value = "";
+  $("hasSession").textContent = d.hasSession ? "(sudah tersimpan, isi lagi untuk mengganti)" : "";
+  $("login").hidden = true; $("panel").hidden = false;
+  logs();
+}
+async function logs() {
+  const r = await api("logs"); if (!r.ok) return;
+  const list = await r.json(); const box = $("logs"); box.textContent = "";
+  if (!list.length) { box.innerHTML = '<p class="msg">Belum ada log. Jalankan sekali dengan mode uji.</p>'; return; }
+  for (const l of list) {
+    const row = document.createElement("div"); row.className = "log";
+    const dot = document.createElement("span"); dot.className = "dot " + (l.ok ? "ok" : "bad");
+    const txt = document.createElement("div");
+    const b = document.createElement("b"); b.textContent = l.target;
+    const note = document.createTextNode(" · " + l.note);
+    const small = document.createElement("small");
+    small.textContent = new Date(l.t).toLocaleString("id-ID") + " · " + l.src;
+    txt.append(b, note, document.createElement("br"), small);
+    row.append(dot, txt); box.append(row);
+  }
+}
+$("enter").onclick = () => { pw = $("pw").value; load(); };
+$("pw").onkeydown = (e) => { if (e.key === "Enter") $("enter").click(); };
+$("save").onclick = async () => {
+  $("save").disabled = true;
+  const body = {
+    enabled: $("enabled").checked, dryRun: $("dryRun").checked, randomPick: $("randomPick").checked,
+    targets: $("targets").value.split("\n"), messages: $("messages").value.split("\n"),
+    delayMin: $("delayMin").value, delayMax: $("delayMax").value, sessionid: $("sessionid").value,
+  };
+  const r = await api("settings", { method: "POST", body: JSON.stringify(body) });
+  $("status").textContent = r.ok ? "Pengaturan disimpan." : "Gagal menyimpan.";
+  if (r.ok) load();
+  $("save").disabled = false;
+};
+$("run").onclick = async () => {
+  $("run").disabled = true; $("status").textContent = "Menjalankan... bisa sampai 1 menit.";
+  try {
+    const d = await (await api("run", { method: "POST" })).json();
+    $("status").textContent = d.ok ? "Selesai. Cek log di bawah." : "Gagal: " + (d.error || "tidak diketahui");
+  } catch { $("status").textContent = "Permintaan terputus (timeout). Cek log."; }
+  logs(); $("run").disabled = false;
+};
+$("refresh").onclick = logs;
+</script>
+</body>
+</html>
