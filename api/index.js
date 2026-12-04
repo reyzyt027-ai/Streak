@@ -97,7 +97,87 @@ async function qrLogin(send) {
       const cur = await shot().catch(() => last);
       if (cur !== last) { last = cur; send({ qr: cur }); } // QR diperbarui TikTok
     }
-    return { ok: false, error: "QR tidak discan dalam 40 detik, coba lagi" };
+    const dbg = await page.screenshot({ encoding: "base64", type: "jpeg", quality: 55 }).catch(() => null);
+    if (dbg) send({ debug: dbg });
+    return { ok: false, error: "QR tidak discan dalam 40 detik (halaman akhir: " + page.url().slice(0, 80) + ")" };
+  } finally {
+    await browser.close();
+  }
+}
+
+// Klik elemen (terdalam) yang teksnya cocok regex. Return teks elemen atau null.
+const clickText = (page, re) => page.evaluate((src) => {
+  const rx = new RegExp(src, "i");
+  const vis = (e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+  const all = [...document.querySelectorAll("button, [role=button], a, li, div, span, p")]
+    .filter((e) => vis(e) && rx.test(e.innerText || ""));
+  const deepest = all.filter((e) => !all.some((o) => o !== e && e.contains(o)));
+  const el = deepest[0];
+  if (!el) return null;
+  el.click();
+  return (el.innerText || "").slice(0, 60);
+}, re);
+const pageText = (page) => page.evaluate(() => document.body.innerText.toLowerCase());
+const snap = (page, q = 55) => page.screenshot({ encoding: "base64", type: "jpeg", quality: q }).catch(() => null);
+
+// Login username/password + kode verifikasi yang diketik di panel (lewat Redis).
+async function passLogin(s, send) {
+  if (!(s.username && s.password)) throw new Error("isi username & password lalu simpan dulu");
+  await redis(["DEL", "vcode"]);
+  const chromium = (await import("@sparticuz/chromium")).default;
+  const puppeteer = (await import("puppeteer-core")).default;
+  const browser = await puppeteer.launch({
+    args: chromium.args, executablePath: await chromium.executablePath(),
+    headless: true, defaultViewport: { width: 1280, height: 900 },
+  });
+  try {
+    const page = await browser.newPage();
+    await page.setUserAgent(UA);
+    send({ info: "membuka halaman login..." });
+    await page.goto(SEL.loginUrl, { waitUntil: "domcontentloaded", timeout: 30000 });
+    await page.waitForSelector(SEL.userInput, { timeout: 15000 });
+    await page.click(SEL.userInput);
+    await page.keyboard.type(s.username, { delay: rnd(50, 130) });
+    await page.click(SEL.passInput);
+    await page.keyboard.type(s.password, { delay: rnd(50, 130) });
+    await sleep(rnd(500, 1200));
+    await page.click(SEL.loginBtn);
+    await sleep(7000);
+
+    const getSession = async () => (await page.cookies("https://www.tiktok.com")).find((x) => x.name === "sessionid");
+    const finish = async (c) => { const old = await getSettings(); await saveSettings({ ...old, sessionid: c.value }); return { ok: true }; };
+    let c = await getSession(); if (c) return finish(c);
+
+    let t = await pageText(page);
+    if (/verify it.s really you|verify your identity|verifikasi/.test(t)) {
+      send({ info: "TikTok minta verifikasi, memilih email..." });
+      let picked = await clickText(page, "e-?mail|@");
+      if (!picked) picked = await clickText(page, "phone|sms|text message|nomor|telepon");
+      await sleep(2500);
+      await clickText(page, "^\\s*(send code|get code|kirim kode|send)\\s*$"); // kalau ada tombol kirim kode
+      await sleep(2500);
+      send({ need: "code", shot: await snap(page), info: "Kode dikirim (cek email/SMS). Ketik kodenya di panel." });
+
+      const end = Date.now() + 120000;
+      let code = null;
+      while (Date.now() < end) { code = await redis(["GET", "vcode"]); if (code) break; await sleep(2000); }
+      if (!code) throw new Error("kode verifikasi tidak dimasukkan tepat waktu");
+      await redis(["DEL", "vcode"]);
+
+      const inp = await page.$('input[inputmode="numeric"], input[type="tel"], input[maxlength="6"], input[type="text"], input:not([type=hidden]):not([type=password])');
+      if (!inp) { send({ debug: await snap(page) }); throw new Error("kolom kode tidak ketemu di halaman verifikasi"); }
+      await inp.click();
+      await page.keyboard.type(String(code).trim(), { delay: rnd(60, 140) });
+      await sleep(600);
+      if (!(await clickText(page, "^\\s*(verify|confirm|next|continue|submit|verifikasi|lanjut)\\s*$"))) await page.keyboard.press("Enter");
+      await sleep(8000);
+      c = await getSession(); if (c) return finish(c);
+      t = await pageText(page);
+    }
+    send({ debug: await snap(page) });
+    if (/captcha|puzzle|slider|drag/.test(t)) throw new Error("TikTok minta captcha, tidak bisa otomatis");
+    if (/incorrect|wrong|salah|invalid/.test(t)) throw new Error("kode atau password salah");
+    throw new Error("login belum berhasil (lihat gambar), URL: " + page.url().slice(0, 80));
   } finally {
     await browser.close();
   }
@@ -217,6 +297,20 @@ module.exports = async (req, res) => {
         sessionid: (b.username || "").trim() !== old.username ? "" : old.sessionid,
       });
       return res.json({ ok: true });
+    }
+    if (a === "code" && req.method === "POST") {
+      const code = String((req.body || {}).code || "").replace(/\s/g, "");
+      if (!code) return res.status(400).json({ error: "kode kosong" });
+      await redis(["SET", "vcode", code, "EX", 180]);
+      return res.json({ ok: true });
+    }
+    if (a === "login" && req.method === "POST") {
+      res.setHeader("Content-Type", "application/x-ndjson; charset=utf-8");
+      res.setHeader("Cache-Control", "no-cache, no-transform");
+      const send = (o) => res.write(JSON.stringify(o) + "\n");
+      try { send({ done: await passLogin(await getSettings(), send) }); }
+      catch (e) { send({ done: { ok: false, error: e.message } }); }
+      return res.end();
     }
     if (a === "qr" && req.method === "POST") {
       res.setHeader("Content-Type", "application/x-ndjson; charset=utf-8");
