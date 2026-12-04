@@ -73,8 +73,13 @@ button:disabled{opacity:.5}
 
   <section>
     <h2>Akun</h2>
-    <label for="sessionid">Cookie sessionid <small id="hasSession"></small></label>
-    <input id="sessionid" type="password" autocomplete="off">
+    <label for="username">Username TikTok / email <small id="hasSession"></small></label>
+    <input id="username" type="text" autocomplete="off">
+    <label for="password">Password TikTok <small id="hasPassword"></small></label>
+    <input id="password" type="password" autocomplete="new-password">
+    <div class="actions"><button id="qr">Login via QR</button></div>
+    <p class="msg" id="qrMsg"></p>
+    <img id="qrImg" alt="QR login TikTok" hidden style="max-width:260px;width:100%;border:2px solid var(--ink);border-radius:4px;margin-top:8px;background:#fff">
   </section>
 
   <div class="actions">
@@ -104,8 +109,9 @@ async function load() {
   $("enabled").checked = d.enabled; $("dryRun").checked = d.dryRun; $("randomPick").checked = d.randomPick;
   $("targets").value = d.targets.join("\n"); $("messages").value = d.messages.join("\n");
   $("delayMin").value = d.delayMin; $("delayMax").value = d.delayMax;
-  $("sessionid").value = "";
-  $("hasSession").textContent = d.hasSession ? "(sudah tersimpan, isi lagi untuk mengganti)" : "";
+  $("username").value = d.username || ""; $("password").value = "";
+  $("hasSession").textContent = d.hasSession ? "(sesi aktif)" : "";
+  $("hasPassword").textContent = d.hasPassword ? "(tersimpan, kosongkan jika tidak diganti)" : "";
   $("login").hidden = true; $("panel").hidden = false;
   logs();
 }
@@ -132,7 +138,7 @@ $("save").onclick = async () => {
   const body = {
     enabled: $("enabled").checked, dryRun: $("dryRun").checked, randomPick: $("randomPick").checked,
     targets: $("targets").value.split("\n"), messages: $("messages").value.split("\n"),
-    delayMin: $("delayMin").value, delayMax: $("delayMax").value, sessionid: $("sessionid").value,
+    delayMin: $("delayMin").value, delayMax: $("delayMax").value, username: $("username").value, password: $("password").value,
   };
   const r = await api("settings", { method: "POST", body: JSON.stringify(body) });
   $("status").textContent = r.ok ? "Pengaturan disimpan." : "Gagal menyimpan.";
@@ -146,6 +152,27 @@ $("run").onclick = async () => {
     $("status").textContent = d.ok ? "Selesai. Cek log di bawah." : "Gagal: " + (d.error || "tidak diketahui");
   } catch { $("status").textContent = "Permintaan terputus (timeout). Cek log."; }
   logs(); $("run").disabled = false;
+};
+$("qr").onclick = async () => {
+  $("qr").disabled = true; $("qrImg").hidden = true;
+  $("qrMsg").textContent = "Membuka TikTok... tunggu QR muncul (sekitar 10 detik).";
+  try {
+    const r = await api("qr", { method: "POST" });
+    const rd = r.body.getReader(), dec = new TextDecoder(); let buf = "";
+    for (;;) {
+      const { value, done } = await rd.read(); if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let i; while ((i = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, i); buf = buf.slice(i + 1); if (!line) continue;
+        const m = JSON.parse(line);
+        if (m.qr) { $("qrImg").src = "data:image/jpeg;base64," + m.qr; $("qrImg").hidden = false;
+          $("qrMsg").textContent = "Buka TikTok di HP → Profil → ikon scan (QR) → scan gambar ini, lalu konfirmasi."; }
+        if (m.done) { $("qrImg").hidden = true;
+          $("qrMsg").textContent = m.done.ok ? "Login berhasil, sesi tersimpan." : "Gagal: " + m.done.error; }
+      }
+    }
+  } catch { $("qrMsg").textContent = "Koneksi terputus. Coba lagi."; }
+  load(); $("qr").disabled = false;
 };
 $("refresh").onclick = logs;
 </script>
