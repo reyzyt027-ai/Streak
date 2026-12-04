@@ -16,7 +16,7 @@ async function redis(cmd) {
 const DEFAULTS = {
   enabled: true, dryRun: false, randomPick: true,
   targets: [], messages: ["🔥", "streak jangan putus 🔥"],
-  delayMin: 8, delayMax: 20, sessionid: "",
+  delayMin: 8, delayMax: 20, sessionid: "", username: "", password: "",
 };
 const getSettings = async () => {
   const raw = await redis(["GET", "settings"]);
@@ -32,6 +32,12 @@ const getLogs = async () => (await redis(["LRANGE", "logs", 0, 49])).map((x) => 
 // ---- Bot. Semua selector TikTok ada di SEL; edit di sini kalau UI TikTok berubah ----
 const SEL = {
   url: "https://www.tiktok.com/messages?lang=en",
+  qrUrl: "https://www.tiktok.com/login/qrcode?lang=en",
+  qrBox: '[data-e2e="qr-code"], [class*="QRCode"], [class*="qr-code"], canvas',
+  loginUrl: "https://www.tiktok.com/login/phone-or-email/email?lang=en",
+  userInput: 'input[name="username"], input[type="text"]',
+  passInput: 'input[type="password"]',
+  loginBtn: '[data-e2e="login-button"], button[type="submit"]',
   chatItem: '[data-e2e="chat-list-item"], [data-e2e="chat-item"]',
   input: '[data-e2e="message-input-area"] [contenteditable="true"], [contenteditable="true"]',
 };
@@ -39,8 +45,66 @@ const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const rnd = (a, b) => Math.floor(a + Math.random() * (b - a + 1));
 
+async function login(page, s) {
+  await page.goto(SEL.loginUrl, { waitUntil: "domcontentloaded", timeout: 30000 });
+  await page.waitForSelector(SEL.userInput, { timeout: 15000 });
+  await page.click(SEL.userInput);
+  await page.keyboard.type(s.username, { delay: rnd(50, 130) });
+  await page.click(SEL.passInput);
+  await page.keyboard.type(s.password, { delay: rnd(50, 130) });
+  await sleep(rnd(500, 1200));
+  await page.click(SEL.loginBtn);
+  await sleep(8000);
+  const stuck = await page.evaluate(() => {
+    const t = document.body.innerText.toLowerCase();
+    return /captcha|verify|verifikasi|puzzle|drag the slider|too many attempts|maximum number of attempts/.test(t);
+  });
+  if (stuck) throw new Error("TikTok minta captcha/verifikasi, login otomatis diblokir");
+  if (page.url().includes("/login")) throw new Error("login gagal: username/password salah atau diblokir");
+}
+
+// Login via QR: kirim gambar QR ke panel lewat stream, lalu tunggu discan dari app TikTok.
+async function qrLogin(send) {
+  const chromium = (await import("@sparticuz/chromium")).default;
+  const puppeteer = (await import("puppeteer-core")).default;
+  const browser = await puppeteer.launch({
+    args: chromium.args,
+    executablePath: await chromium.executablePath(),
+    headless: true,
+    defaultViewport: { width: 1280, height: 900 },
+  });
+  try {
+    const page = await browser.newPage();
+    await page.setUserAgent(UA);
+    await page.goto(SEL.qrUrl, { waitUntil: "domcontentloaded", timeout: 30000 });
+    await sleep(5000);
+    const shot = async () => {
+      const el = await page.$(SEL.qrBox);
+      return (el ? await el.screenshot({ encoding: "base64", type: "jpeg", quality: 80 })
+                 : await page.screenshot({ encoding: "base64", type: "jpeg", quality: 60 }));
+    };
+    let last = await shot();
+    send({ qr: last });
+    const end = Date.now() + 40000;
+    while (Date.now() < end) {
+      await sleep(3000);
+      const c = (await page.cookies("https://www.tiktok.com")).find((x) => x.name === "sessionid");
+      if (c) {
+        const old = await getSettings();
+        await saveSettings({ ...old, sessionid: c.value });
+        return { ok: true };
+      }
+      const cur = await shot().catch(() => last);
+      if (cur !== last) { last = cur; send({ qr: cur }); } // QR diperbarui TikTok
+    }
+    return { ok: false, error: "QR tidak discan dalam 40 detik, coba lagi" };
+  } finally {
+    await browser.close();
+  }
+}
+
 async function runStreak(s, src) {
-  if (!s.sessionid) throw new Error("sessionid belum diisi");
+  if (!s.sessionid && !(s.username && s.password)) throw new Error("belum login: pakai login QR atau isi username/password");
   if (!s.targets.length) throw new Error("daftar target kosong");
   if (!s.messages.length) throw new Error("daftar pesan kosong");
 
@@ -56,13 +120,24 @@ async function runStreak(s, src) {
   try {
     const page = await browser.newPage();
     await page.setUserAgent(UA);
-    await page.setCookie({
-      name: "sessionid", value: s.sessionid, domain: ".tiktok.com",
-      path: "/", httpOnly: true, secure: true,
-    });
+    // Sesi hasil login sebelumnya dipakai ulang (otomatis), supaya tidak login tiap hari.
+    if (s.sessionid) {
+      await page.setCookie({
+        name: "sessionid", value: s.sessionid, domain: ".tiktok.com",
+        path: "/", httpOnly: true, secure: true,
+      });
+    }
     await page.goto(SEL.url, { waitUntil: "domcontentloaded", timeout: 30000 });
     await sleep(6000);
-    if (page.url().includes("/login")) throw new Error("sessionid expired / tidak valid");
+    if (page.url().includes("/login")) {
+      if (!(s.username && s.password)) throw new Error("sesi habis, login lagi via QR atau isi username/password");
+      await login(page, s);
+      await page.goto(SEL.url, { waitUntil: "domcontentloaded", timeout: 30000 });
+      await sleep(6000);
+      if (page.url().includes("/login")) throw new Error("login gagal, sesi tidak terbentuk");
+      const c = (await page.cookies("https://www.tiktok.com")).find((x) => x.name === "sessionid");
+      if (c) await saveSettings({ ...s, sessionid: c.value });
+    }
 
     let i = 0;
     for (const target of s.targets) {
@@ -124,8 +199,8 @@ module.exports = async (req, res) => {
     if (!admin) return res.status(401).json({ error: "unauthorized" });
 
     if (a === "settings" && req.method === "GET") {
-      const { sessionid, ...rest } = await getSettings();
-      return res.json({ ...rest, hasSession: !!sessionid });
+      const { sessionid, password, ...rest } = await getSettings();
+      return res.json({ ...rest, hasSession: !!sessionid, hasPassword: !!password });
     }
     if (a === "settings" && req.method === "POST") {
       const b = req.body || {};
@@ -136,9 +211,20 @@ module.exports = async (req, res) => {
         messages: (b.messages || []).map((x) => x.trim()).filter(Boolean),
         delayMin: Math.max(3, Number(b.delayMin) || 8),
         delayMax: Math.max(3, Number(b.delayMax) || 20),
-        sessionid: b.sessionid ? b.sessionid.trim() : old.sessionid,
+        username: (b.username || "").trim(),
+        password: b.password ? b.password : old.password,
+        // ganti akun -> buang sesi lama supaya login ulang
+        sessionid: (b.username || "").trim() !== old.username ? "" : old.sessionid,
       });
       return res.json({ ok: true });
+    }
+    if (a === "qr" && req.method === "POST") {
+      res.setHeader("Content-Type", "application/x-ndjson; charset=utf-8");
+      res.setHeader("Cache-Control", "no-cache, no-transform");
+      const send = (o) => res.write(JSON.stringify(o) + "\n");
+      try { send({ done: await qrLogin(send) }); }
+      catch (e) { send({ done: { ok: false, error: e.message } }); }
+      return res.end();
     }
     if (a === "logs") return res.json(await getLogs());
     if (a === "run" && req.method === "POST") return res.json(await exec(await getSettings(), "manual"));
@@ -147,4 +233,3 @@ module.exports = async (req, res) => {
     return res.status(500).json({ error: e.message });
   }
 };
-  
